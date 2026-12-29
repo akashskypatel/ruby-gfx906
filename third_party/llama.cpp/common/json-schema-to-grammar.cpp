@@ -1072,12 +1072,15 @@ public:
         return "";
     }
 
-    void check_errors() {
+    void check_errors(std::vector<std::string> * warnings = nullptr) {
         if (!_errors.empty()) {
             throw std::invalid_argument("JSON schema conversion failed:\n" + string_join(_errors, "\n"));
         }
         if (!_warnings.empty()) {
             fprintf(stderr, "WARNING: JSON schema conversion was incomplete: %s\n", string_join(_warnings, "; ").c_str());
+            if (warnings) {
+                warnings->insert(warnings->end(), _warnings.begin(), _warnings.end());
+            }
         }
     }
 
@@ -1090,7 +1093,7 @@ public:
     }
 };
 
-std::string json_schema_to_grammar(const common_json & schema, bool force_gbnf) {
+std::string json_schema_to_grammar(const common_json & schema, bool force_gbnf, std::vector<std::string> * warnings) {
 #ifdef LLAMA_USE_LLGUIDANCE
     if (!force_gbnf) {
         return "%llguidance {}\nstart: %json " + schema.dump();
@@ -1099,16 +1102,16 @@ std::string json_schema_to_grammar(const common_json & schema, bool force_gbnf) 
     (void)force_gbnf;
 #endif // LLAMA_USE_LLGUIDANCE
     try {
-        return json_schema_to_grammar(common_chat_schema_from_json(schema));
+        return json_schema_to_grammar(common_chat_schema_from_json(schema), warnings);
     } catch (const std::runtime_error & e) {
         throw std::invalid_argument(std::string("JSON schema conversion failed:\n") + e.what());
     }
 }
 
-std::string json_schema_to_grammar(const common_chat_schema_document & schema) {
+std::string json_schema_to_grammar(const common_chat_schema_document & schema, std::vector<std::string> * warnings) {
     common_chat_schema_converter converter(false);
     converter.visit(*schema.root, "");
-    converter.check_errors();
+    converter.check_errors(warnings);
     return converter.format_grammar();
 }
 

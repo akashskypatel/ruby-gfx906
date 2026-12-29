@@ -3443,12 +3443,20 @@ struct Prep {
     bool stream = false;
     std::function<common_chat_msg(const std::string &, bool)> parse;
     std::function<size_t(const std::string &)> consumed;   // Inkling: see StreamGuard::consumed_end
-    bool schema_unenforced = false;   // non-strict response_format whose grammar did not parse: reply is not constrained
+    bool schema_unenforced = false;   // non-strict response_format whose grammar did not parse or was incomplete
+    std::string schema_warning;
 };
+static std::string join_schema_warnings(const std::vector<std::string> & ws) {
+    std::string out;
+    for (size_t i = 0; i < ws.size(); ++i) { if (i) out += "; "; out += ws[i]; }
+    return out;
+}
 static void set_schema_headers(httplib::Response & res, const Prep & p) {
     if (!p.schema_unenforced) return;
     res.set_header("X-Ruby-Schema-Enforced", "false");
-    res.set_header("X-Ruby-Schema-Warning", "the response_format grammar did not parse: reply is not constrained");
+    std::string warn = p.schema_warning.empty() ? "the response_format grammar did not parse: reply is not constrained" : p.schema_warning;
+    for (char & c : warn) if (c == '\r' || c == '\n') c = ' ';
+    res.set_header("X-Ruby-Schema-Warning", warn);
 }
 struct Reply {
     common_chat_msg msg;
@@ -4277,7 +4285,8 @@ static int run(int argc, char ** argv) {
             go.prefilled_recipient = rd.prefilled_recipient;
             go.required = tchoice == "required";
             go.parallel_tool_calls = par;
-            const std::string gmr = gl::reply_grammar(schema, tools, go, tool_gmr, [](const json & s) { return json_schema_to_grammar(common_json::parse(s.dump())); });
+            std::vector<std::string> schema_warnings;
+            const std::string gmr = gl::reply_grammar(schema, tools, go, tool_gmr, [&](const json & s) { return json_schema_to_grammar(common_json::parse(s.dump()), false, &schema_warnings); });
             if (!gmr.empty()) {
                 auto gp = std::make_shared<common_chat_params>();
                 gp->grammar = gmr;
@@ -4285,6 +4294,12 @@ static int run(int argc, char ** argv) {
                 g.grammar = gp;
             }
             if (!schema.is_null()) {   // before the reply starts
+                if (!schema_warnings.empty()) {
+                    const std::string joined = join_schema_warnings(schema_warnings);
+                    if (strict_answer) throw std::invalid_argument("strict JSON Schema conversion was incomplete: " + joined);
+                    p.schema_unenforced = true;
+                    p.schema_warning = "JSON schema conversion was incomplete: " + joined;
+                }
                 Sampler probe(g.sp, tx.n_vocab());
                 if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar)) {
                     if (strict_answer)
@@ -4292,7 +4307,8 @@ static int run(int argc, char ** argv) {
                     if (!g.grammar)
                         fprintf(stderr, "g9: the response_format grammar did not parse: sampling without it\n");
                     p.schema_unenforced = true;
-                    g.grammar.reset();
+                    p.schema_warning = "the response_format grammar did not parse: reply is not constrained";
+                g.grammar.reset();
                 }
             }
             if (strict) {
@@ -4491,12 +4507,13 @@ static int run(int argc, char ** argv) {
             g.grammar = gp;
         } else if (!ink_chat && cp.grammar_lazy && !cp.grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = p.cp;
         bool want_answer_grammar = false;
+        std::vector<std::string> schema_warnings;
         if (!schema.is_null()) {   // response_format: the answer (after any thinking) is JSON matching the schema
             // beside tools the reply is a tool call or the JSON answer (codex exec --output-schema sends both); a required call wins
             const bool beside = !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
             want_answer_grammar = !(beside && need_call);
             auto gp = std::make_shared<common_chat_params>();
-            gp->grammar = json_schema_to_grammar(common_json::parse(schema.dump()));
+            gp->grammar = json_schema_to_grammar(common_json::parse(schema.dump()), false, &schema_warnings);
             if (beside && need_call && !ink_chat) gp = nullptr;   // the grammar set above
             else if (beside && !ink_chat) {
                 const std::string calls = g9api::grammar_calls_required(cp.grammar);
@@ -4555,6 +4572,12 @@ static int run(int argc, char ** argv) {
             if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
         }
         if (strict_answer || want_answer_grammar) {
+            if (!schema_warnings.empty()) {
+                const std::string joined = join_schema_warnings(schema_warnings);
+                if (strict_answer) throw std::invalid_argument("strict JSON Schema conversion was incomplete: " + joined);
+                p.schema_unenforced = true;
+                p.schema_warning = "JSON schema conversion was incomplete: " + joined;
+            }
             // Fail before SSE headers for strict schemas; non-strict schemas that do not parse run unconstrained and mark the reply.
             Sampler probe(g.sp, tx.n_vocab());
             if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar)) {
@@ -4563,6 +4586,7 @@ static int run(int argc, char ** argv) {
                 if (!g.grammar)
                     fprintf(stderr, "g9: the response_format grammar did not parse: sampling without it\n");
                 p.schema_unenforced = true;
+                p.schema_warning = "the response_format grammar did not parse: reply is not constrained";
                 g.grammar.reset();
             }
         }
