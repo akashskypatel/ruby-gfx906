@@ -3443,7 +3443,13 @@ struct Prep {
     bool stream = false;
     std::function<common_chat_msg(const std::string &, bool)> parse;
     std::function<size_t(const std::string &)> consumed;   // Inkling: see StreamGuard::consumed_end
+    bool schema_unenforced = false;   // non-strict response_format whose grammar did not parse: reply is not constrained
 };
+static void set_schema_headers(httplib::Response & res, const Prep & p) {
+    if (!p.schema_unenforced) return;
+    res.set_header("X-Ruby-Schema-Enforced", "false");
+    res.set_header("X-Ruby-Schema-Warning", "the response_format grammar did not parse: reply is not constrained");
+}
 struct Reply {
     common_chat_msg msg;
     GenOut o;
@@ -4278,10 +4284,16 @@ static int run(int argc, char ** argv) {
                 gp->grammar_lazy = false;
                 g.grammar = gp;
             }
-            if (strict_answer) {   // before the reply starts
+            if (!schema.is_null()) {   // before the reply starts
                 Sampler probe(g.sp, tx.n_vocab());
-                if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar))
-                    throw std::invalid_argument("strict JSON Schema requires grammar enforcement, and this schema's grammar is off or did not compile");
+                if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar)) {
+                    if (strict_answer)
+                        throw std::invalid_argument("strict JSON Schema requires grammar enforcement, and this schema's grammar is off or did not compile");
+                    if (!g.grammar)
+                        fprintf(stderr, "g9: the response_format grammar did not parse: sampling without it\n");
+                    p.schema_unenforced = true;
+                    g.grammar.reset();
+                }
             }
             if (strict) {
                 Sampler probe(g.sp, tx.n_vocab());
@@ -4478,9 +4490,11 @@ static int run(int argc, char ** argv) {
             else fprintf(stderr, "g9-server: tool_choice required: no optional tool-call-root rule in the tool-call grammar; it is used as written\n");
             g.grammar = gp;
         } else if (!ink_chat && cp.grammar_lazy && !cp.grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = p.cp;
+        bool want_answer_grammar = false;
         if (!schema.is_null()) {   // response_format: the answer (after any thinking) is JSON matching the schema
             // beside tools the reply is a tool call or the JSON answer (codex exec --output-schema sends both); a required call wins
             const bool beside = !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+            want_answer_grammar = !(beside && need_call);
             auto gp = std::make_shared<common_chat_params>();
             gp->grammar = json_schema_to_grammar(common_json::parse(schema.dump()));
             if (beside && need_call && !ink_chat) gp = nullptr;   // the grammar set above
@@ -4540,11 +4554,17 @@ static int run(int argc, char ** argv) {
             g.ink_call = one("<|content_invoke_tool_json|>"); g.ink_text = one("<|content_text|>"); g.ink_think = one("<|content_thinking|>");
             if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
         }
-        if (strict_answer) {
-            // Fail before SSE headers even when the sampler would otherwise allow unconstrained text.
+        if (strict_answer || want_answer_grammar) {
+            // Fail before SSE headers for strict schemas; non-strict schemas that do not parse run unconstrained and mark the reply.
             Sampler probe(g.sp, tx.n_vocab());
-            if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar))
-                throw std::invalid_argument("strict JSON Schema grammar could not be loaded. Simplify the schema");
+            if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar)) {
+                if (strict_answer)
+                    throw std::invalid_argument("strict JSON Schema grammar could not be loaded. Simplify the schema");
+                if (!g.grammar)
+                    fprintf(stderr, "g9: the response_format grammar did not parse: sampling without it\n");
+                p.schema_unenforced = true;
+                g.grammar.reset();
+            }
         }
         if (strict) {
             // The sampler tolerates a grammar that did not compile: look here whether there is one to hold the model to.
@@ -4704,6 +4724,7 @@ static int run(int argc, char ** argv) {
             cache_bind(cache, p);
         } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
+        set_schema_headers(res, p);
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
         auto usage = [scoped = bool(p.g.scope)](const GenOut & o) {
@@ -4755,6 +4776,7 @@ static int run(int argc, char ** argv) {
             json j = {{"id", id}, {"object", "chat.completion"}, {"created", created}, {"model", alias},
                       {"choices", json::array({ch})},
                       {"usage", usage(r.o)}, {"timings", timings(r.o)}};
+            if (p.schema_unenforced) j["ruby_schema_enforced"] = false;
             res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
             return;
         }
@@ -4811,6 +4833,7 @@ static int run(int argc, char ** argv) {
             }
             json last = chunk(json::object(), any_tool && !cut_in_call(guard, o.finish) ? std::string("tool_calls") : o.finish);
             last["usage"] = usage(o); last["timings"] = timings(o);
+            if (p.schema_unenforced) last["ruby_schema_enforced"] = false;
             send(last);
             ka.write("data: [DONE]\n\n");
             ka.stop();
@@ -4854,6 +4877,7 @@ static int run(int argc, char ** argv) {
     auto open_response = [&](ResponsesTurn & t) {   // the response object the reply's events carry
         t.items.new_id = [](const char * pre) { return rand_id(pre); };
         t.base = g9api::resp_object(t.body, rand_id("resp_"), alias);
+        if (t.p.schema_unenforced) t.base["ruby_schema_enforced"] = false;
         response_state.decorate(t.state, t.base);
     };
     auto prepare_responses = [&](const httplib::Request & rq, ResponsesTurn & t, bool generate) {   // generate false: checked or counted only
@@ -4892,6 +4916,7 @@ static int run(int argc, char ** argv) {
         catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         Prep & p = t->p;
         if (!t->compact_only && too_long(p)) { oai_too_long(res, p, "input"); return; }
+        set_schema_headers(res, p);
         const bool saved = !t->state.session.empty() || !t->compaction.is_null();
         if (saved) res.set_header("Cache-Control", "private, no-store");
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
@@ -5005,6 +5030,7 @@ static int run(int argc, char ** argv) {
             } else p = prepare(g9api::ollama_chat_to_oai(body));
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
+        set_schema_headers(res, p);
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
@@ -5025,6 +5051,7 @@ static int run(int argc, char ** argv) {
             j["done"] = true;
             j["done_reason"] = g9api::ollama_done_reason(r.o.finish);
             ollama_stats(j, r.o);
+            if (p.schema_unenforced) j["ruby_schema_enforced"] = false;
             res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
             return;
         }
@@ -5079,6 +5106,7 @@ static int run(int argc, char ** argv) {
             last["done"] = true;
             last["done_reason"] = g9api::ollama_done_reason(o.finish);
             ollama_stats(last, o);
+            if (p.schema_unenforced) last["ruby_schema_enforced"] = false;
             line(last);
             watch.reset();
             sink.done();
@@ -5151,6 +5179,7 @@ static int run(int argc, char ** argv) {
             anth_err(res, 400, "prompt is too long: " + std::to_string(p.toks.size()) + " tokens > " + std::to_string((int) n_ctx - reply_room(p)) + " maximum");
             return;
         }
+        set_schema_headers(res, p);
         const std::string id = rand_id("msg_");
         const std::string model = body.is_object() && body.contains("model") && body["model"].is_string() ? body["model"].get<std::string>() : alias;
         auto usage = [](const GenOut & o) {   // input_tokens counts the prompt tokens processed; the reused prefix is a cache read
