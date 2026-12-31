@@ -600,7 +600,7 @@ __device__ __forceinline__ pf2_h2 pf2_pair(pf2_h8 x, int i) {
     return pf2_h2{x[2 * i], x[2 * i + 1]};
 }
 
-__global__ void __launch_bounds__(PF2_THREADS, 2) attention_pf2(
+__global__ void __launch_bounds__(PF2_THREADS, 1) attention_pf2(
         float * __restrict__ out, const float * __restrict__ q, const __half * __restrict__ cache,
         int pos0, int T) {
     constexpr int H = 32, G = 16, D = 128, KT = 64, N = PF2_THREADS / 16;
@@ -762,7 +762,7 @@ __global__ void __launch_bounds__(PF2_THREADS, 2) attention_pf2(
     }
 }
 __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
-    dst += 512 * (*pos);
+    dst += size_t(*pos) * 512;
     int i = blockIdx.x * 64 + threadIdx.x;
     dst[blockIdx.y * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
@@ -882,7 +882,7 @@ struct Cascade::Engine {
     std::chrono::steady_clock::time_point lap_t;
     long lap_n = 0;
     const bool prof = getenv("G9_CASCADE_PROF") && atoi(getenv("G9_CASCADE_PROF"));
-    bool wide, even, mixed, keys;
+    bool wide, even, mixed, keys, f32_float_gemm;
     Engine(const GGUFFile &f) {
         auto &emb = f.at("token_embd.weight");
         // The mixed Q5_0/Q5_1 family needs separate affine offsets. Uniform
@@ -934,6 +934,7 @@ struct Cascade::Engine {
         step.alloc();
         input.alloc(chunk * 4);
         keys = !getenv("G9_CASCADE_KEYS") || atoi(getenv("G9_CASCADE_KEYS")) != 0;   // attention_keys; 0: the attention of 2.2.4
+        f32_float_gemm = !getenv("G9_CASCADE_SSM_OUT_F32") || atoi(getenv("G9_CASCADE_SSM_OUT_F32")) != 0;
         G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         // Passes of 16 tokens or more go through the GEMMs and scan_rows (G9_CASCADE_GEMM=0: the decode kernels for every pass,
         // which replay byte for byte). Their activation arithmetic differs from the decode kernels', as on the other models.
@@ -941,6 +942,7 @@ struct Cascade::Engine {
         if (wide) {
             try {
                 gemm = std::make_unique<Gemm>(stream);
+                gemm->set_even(even);
             } catch (...) {
                 (void)hipStreamDestroy(stream);
                 throw;
@@ -1128,7 +1130,10 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         };
         auto dense = [&](const DevMat *m, float *dst, float *in, int nt, bool ready = false) {
             if (nt >= 16 && e.wide) {
-                e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
+                if (!m->quant() && e.f32_float_gemm)
+                    e.gemm->run_f32(*m, in, m->L.K, dst, m->L.N, nt);
+                else
+                    e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
                 return;
             }
             if (!m->quant()) {
@@ -1167,7 +1172,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                 lap("S in");
                 conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
                 lap("S conv");
-                if (e.keys && e.wide && batch >= 16) {   // fewer rows: scan, with decode's own sums
+                if (e.wide && batch >= 16) {   // fewer rows: scan, with decode's own sums
                     scan_dt<<<batch, 64, 0, stream>>>(sd, a, l.a, l.dt);
                     scan_rows<<<dim3(64, SCAN_W), 64, 0, stream>>>(sp, st + 6144 * 3, b, sd, batch);
                     scan_out<<<dim3(64, batch), 64, 0, stream>>>(c, sp, a, b, l.d, batch);
